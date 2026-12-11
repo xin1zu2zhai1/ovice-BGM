@@ -269,6 +269,12 @@ export function titleFromUrl(url) {
     }
 }
 
+// 曲名が、URL のファイル名から自動で付けたものか（そうなら、タグの曲名を代わりに表示する）
+const normSpace = (s) => s.replace(/\s+/g, ' ').trim();
+export function isAutoTitle(track) {
+    return normSpace(track.title) === normSpace(titleFromUrl(track.url).slice(0, 200));
+}
+
 function cleanTitle(t, url) {
     const s = typeof t === 'string' ? t.replace(/\s+/g, ' ').trim() : '';
     return (s || titleFromUrl(url)).slice(0, 200);

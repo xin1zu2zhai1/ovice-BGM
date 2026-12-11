@@ -9,11 +9,11 @@
 // - 置き場所が許可（CORS）を出さない曲は、効果なしの audio で再生する
 import {
     emptyState, isNewer, sameVersion, sameContent, sanitizeState, safeUrl, titleFromUrl,
-    directMediaUrl, isDriveUrl, DRIVE_UNSUPPORTED,
+    directMediaUrl, isDriveUrl, DRIVE_UNSUPPORTED, isAutoTitle,
     advanceOnEnd, actPlay, actPause, actSeek, actSelect, actNext, actPrev, actAdd, actRemove,
     actShuffle, actRepeat, actRate, parsePlaylist, stateFromPlaylist, pickLeader, canControl,
 } from './sync.js';
-import { coverFor } from './cover.js';
+import { coverFor, titleFor } from './cover.js';
 import { createOviceClient, inOvice } from './ovice.js';
 
 const EV_STATE = 'ovice-bgm:state';
@@ -178,14 +178,14 @@ function syncAudio(mode) {
             updateFxNote();
             hideCover();
             fileNameEl.classList.add('error');
-            fileNameEl.textContent = `${DRIVE_UNSUPPORTED}: ${track.title}`;
+            fileNameEl.textContent = `${DRIVE_UNSUPPORTED}: ${displayTitle(track)}`;
             updateUnlock();
             return;
         }
         const plain = plainUrls.has(track.url);
         loadMedia(track.url, plain);
         fileNameEl.classList.remove('error');
-        fileNameEl.textContent = track.title;
+        fileNameEl.textContent = displayTitle(track);
         if (plain) hideCover(); // 許可がないので、カバー画像も読めない
         else showCover(track);
         mode = 'load';
@@ -367,7 +367,7 @@ onMedia('error', () => {
         return;
     }
     fileNameEl.classList.add('error');
-    fileNameEl.textContent = `再生できない曲です（見つからないか、外部からの再生が許可されていません）: ${t.title}`;
+    fileNameEl.textContent = `再生できない曲です（見つからないか、外部からの再生が許可されていません）: ${displayTitle(t)}`;
 });
 
 // 曲の終わり: 全員が同じ規則で次に進む（版は変えず、送らない）
@@ -523,7 +523,7 @@ function formatTime(seconds) {
 // ===== 画面 =====
 function render() {
     const t = currentTrack();
-    if (t && !fileNameEl.classList.contains('error')) fileNameEl.textContent = t.title;
+    if (t && !fileNameEl.classList.contains('error')) fileNameEl.textContent = displayTitle(t);
     if (!t) {
         fileNameEl.classList.remove('error');
         fileNameEl.textContent = playlistError || (S.queue.length ? '' : '曲がありません');
@@ -558,7 +558,8 @@ function renderPlaylist() {
         // 曲名は textContent で入れる（HTML として解釈させない）
         const label = document.createElement('span');
         label.className = 'label';
-        label.textContent = `${index + 1}. ${track.title}`;
+        label.dataset.index = String(index);
+        label.textContent = `${index + 1}. ${displayTitle(track)}`;
         label.title = track.url;
         item.append(label);
         if (iCanControl) {
@@ -583,6 +584,52 @@ function renderPlaylist() {
         playlistEl.appendChild(empty);
     }
     queueCountEl.textContent = `キュー（${S.queue.length}曲）`;
+    requestTagTitles();
+}
+
+// ===== タグの曲名 =====
+// 曲名が自動で付けたもの（ファイル名）なら、曲に埋め込まれた曲名を表示する。
+// 共有の状態は変えず、表示だけを差し替える（全員が同じファイルを読むので、同じ曲名になる）
+const tagTitles = new Map();       // url → 曲名
+const titleRequested = new Set();  // 読みに行った url
+const titleWaiting = [];
+let titleActive = 0;
+const TITLE_PARALLEL = 2;
+
+function displayTitle(track) {
+    return (isAutoTitle(track) && tagTitles.get(track.url)) || track.title;
+}
+
+function requestTagTitles() {
+    for (const t of S.queue) {
+        if (titleRequested.has(t.url) || !isAutoTitle(t) || isDriveUrl(t.url) || plainUrls.has(t.url)) continue;
+        titleRequested.add(t.url);
+        titleWaiting.push(t.url);
+    }
+    while (titleActive < TITLE_PARALLEL && titleWaiting.length) {
+        const url = titleWaiting.shift();
+        titleActive++;
+        titleFor(url).then((title) => {
+            if (title) {
+                tagTitles.set(url, title);
+                updateTitles();
+            }
+        }).finally(() => {
+            titleActive--;
+            requestTagTitles();
+        });
+    }
+}
+
+// キューを作り直さずに、曲名の文字だけを書き換える（作り直すと、押している途中のクリックが消える）
+function updateTitles() {
+    playlistEl.querySelectorAll('.label').forEach((label) => {
+        const index = Number(label.dataset.index);
+        const t = S.queue[index];
+        if (t) label.textContent = `${index + 1}. ${displayTitle(t)}`;
+    });
+    const t = currentTrack();
+    if (t && !fileNameEl.classList.contains('error')) fileNameEl.textContent = displayTitle(t);
 }
 
 function renderStatus() {

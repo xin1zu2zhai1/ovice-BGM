@@ -1,4 +1,4 @@
-// 曲に埋め込まれたカバー画像（アルバムアート）を読み取る
+// 曲に埋め込まれたカバー画像（アルバムアート）と曲名を読み取る
 //
 // 曲はネット上にあるので、ファイル全体ではなく必要な部分だけを Range リクエストで取り寄せる。
 // サーバーが Range に対応していなければ、ファイル全体を一度だけ受け取って読む。
@@ -6,10 +6,12 @@
 
 const CHUNK = 64 * 1024;               // 一度に取り寄せる最小の量
 const MAX_FETCH = 32 * 1024 * 1024;    // カバー画像のために受け取る量の上限
+const MAX_TITLE_FETCH = 8 * 1024 * 1024; // 曲名のために受け取る量の上限
 
 class RemoteSource {
-    constructor(url) {
+    constructor(url, maxFetch = MAX_FETCH) {
         this.url = url;
+        this.maxFetch = maxFetch;
         this.size = Infinity;   // 最初の応答で分かる
         this.chunks = [];       // [{ start, bytes }]
         this.full = null;
@@ -26,7 +28,7 @@ class RemoteSource {
             }
         }
         const last = Math.min(Math.max(end, start + CHUNK), this.size) - 1;
-        if (this.fetched + (last - start + 1) > MAX_FETCH) throw new Error('読み取る量が多すぎます');
+        if (this.fetched + (last - start + 1) > this.maxFetch) throw new Error('読み取る量が多すぎます');
         const res = await fetch(this.url, { headers: { Range: `bytes=${start}-${last}` } });
         if (res.status === 206) {
             const m = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/.exec(res.headers.get('Content-Range') || '');
@@ -46,7 +48,7 @@ class RemoteSource {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         // Range を無視して全体が返ってきた
         const length = Number(res.headers.get('Content-Length'));
-        if (length > MAX_FETCH) {
+        if (!(length <= this.maxFetch)) {
             res.body?.cancel();
             throw new Error('ファイルが大きすぎます');
         }
@@ -69,6 +71,20 @@ export function coverFor(url) {
         coverCache.set(url, p);
     }
     return coverCache.get(url);
+}
+
+const titleCache = new Map(); // url → Promise<曲名 | null>
+
+// タグの曲名（ID3 の TIT2、FLAC・Ogg の TITLE、MP4 の ©nam）。カバー画像は読まない
+export function titleFor(url) {
+    if (!titleCache.has(url)) {
+        const p = extractTitle(new RemoteSource(url, MAX_TITLE_FETCH)).catch((err) => {
+            console.warn('曲名を読み取れませんでした:', url, err);
+            return null;
+        });
+        titleCache.set(url, p);
+    }
+    return titleCache.get(url);
 }
 
 // 対応: MP3 などの ID3v2 (v2.2〜2.4)、FLAC、MP4/M4A、Ogg (Vorbis / Opus)、WAV・AIFF の ID3 チャンク
@@ -446,6 +462,247 @@ async function readChunkId3(blob, bigEndian) {
         const id = ascii(h, 0, 4);
         const size = bigEndian ? u32be(h, 4) : u32le(h, 4);
         if (id === 'id3 ' || id === 'ID3 ') return (await readId3At(blob, pos + 8)).picture;
+        pos += 8 + size + (size & 1);
+    }
+    return null;
+}
+
+// ===== 曲名 =====
+// カバー画像は数百 KB あることが多いので、曲名のフレームだけを拾い読みする
+async function extractTitle(file) {
+    const head = await readBytes(file, 0, 12);
+    if (head.length < 12) return null;
+    const magic = ascii(head, 0, 4);
+    if (magic.startsWith('ID3')) {
+        const tag = await readId3Title(file, 0);
+        if (tag.title) return tag.title;
+        const next = await readBytes(file, tag.end, 4);
+        if (next.length === 4 && ascii(next, 0, 4) === 'fLaC') return readFlacTitle(file, tag.end + 4);
+        return null;
+    }
+    if (magic === 'fLaC') return readFlacTitle(file, 4);
+    if (ascii(head, 4, 4) === 'ftyp') return readMp4Title(file);
+    if (magic === 'OggS') return readOggTitle(file);
+    if (magic === 'RIFF' && ascii(head, 8, 4) === 'WAVE') return readChunkId3Title(file, false);
+    if (magic === 'FORM' && /^AIF[FC]$/.test(ascii(head, 8, 4))) return readChunkId3Title(file, true);
+    return null;
+}
+
+const utf8 = new TextDecoder('utf-8');
+const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+let sjisStrict = null;
+try { sjisStrict = new TextDecoder('shift_jis', { fatal: true }); } catch (e) { /* 使えない環境 */ }
+
+function cleanText(s) {
+    const t = s.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return t ? t.slice(0, 200) : null;
+}
+
+// ID3 の「ISO-8859-1」は、日本では Shift_JIS で書かれていることがある。UTF-8 → Shift_JIS → Latin-1 の順に試す
+function decodeLegacy(b) {
+    if (b.every((x) => x < 0x80)) return latin1(b);
+    try { return utf8Strict.decode(b); } catch (e) { /* 次へ */ }
+    if (sjisStrict) {
+        try { return sjisStrict.decode(b); } catch (e) { /* 次へ */ }
+    }
+    return latin1(b);
+}
+
+function decodeId3Text(d) {
+    if (!d || d.length < 2) return null;
+    const enc = d[0];
+    let b = d.subarray(1);
+    if (enc === 1 || enc === 2) {
+        let le = enc === 1;
+        if (b[0] === 0xff && b[1] === 0xfe) { le = true; b = b.subarray(2); }
+        else if (b[0] === 0xfe && b[1] === 0xff) { le = false; b = b.subarray(2); }
+        let n = 0;
+        while (n + 1 < b.length && !(b[n] === 0 && b[n + 1] === 0)) n += 2; // 値が複数あれば最初だけ
+        return cleanText(new TextDecoder(le ? 'utf-16le' : 'utf-16be').decode(b.subarray(0, n)));
+    }
+    const z = b.indexOf(0);
+    if (z >= 0) b = b.subarray(0, z);
+    return cleanText(enc === 3 ? utf8.decode(b) : decodeLegacy(b));
+}
+
+const looksLikeFrame = (h, idLen) => h.length >= idLen && /^[A-Z0-9]+$/.test(ascii(h, 0, idLen));
+
+// --- ID3v2: フレームの頭だけを読んで進み、曲名のフレームだけを中まで読む ---
+async function readId3Title(src, offset) {
+    const h = await readBytes(src, offset, 10);
+    if (h.length < 10 || ascii(h, 0, 3) !== 'ID3') return { title: null, end: offset };
+    const ver = h[3], flags = h[5];
+    const size = syncsafe(h, 6);
+    const end = offset + 10 + size + (ver === 4 && (flags & 0x10) ? 10 : 0);
+    if (ver < 2 || ver > 4 || (ver === 2 && (flags & 0x40))) return { title: null, end };
+    const want = ver === 2 ? 'TT2' : 'TIT2';
+    const idLen = ver === 2 ? 3 : 4, hdrLen = ver === 2 ? 6 : 10;
+    const tagEnd = offset + 10 + size;
+
+    // タグ全体に非同期化がかかっていると（v2.2/2.3）フレームの位置がずれるので、全体を読んでから探す
+    if (ver < 4 && (flags & 0x80)) {
+        const body = removeUnsync(await readBytes(src, offset + 10, size));
+        let pos = ver === 3 && (flags & 0x40) ? 4 + u32be(body, 0) : 0;
+        while (pos + hdrLen <= body.length) {
+            const id = ascii(body, pos, idLen);
+            if (!/^[A-Z0-9]+$/.test(id)) break;
+            const frameSize = ver === 2 ? u24be(body, pos + 3) : u32be(body, pos + 4);
+            const start = pos + hdrLen;
+            pos = start + frameSize;
+            if (pos > body.length) break;
+            if (id !== want) continue;
+            const data = await decodeId3FrameData(body.subarray(start, pos), ver, ver === 2 ? 0 : body[start - 1], flags);
+            return { title: decodeId3Text(data), end };
+        }
+        return { title: null, end };
+    }
+
+    let pos = offset + 10;
+    if (ver >= 3 && (flags & 0x40)) {
+        const x = await readBytes(src, pos, 4);
+        if (x.length < 4) return { title: null, end };
+        pos += ver === 3 ? 4 + u32be(x, 0) : syncsafe(x, 0);
+    }
+    for (let n = 0; n < 4096 && pos + hdrLen <= tagEnd; n++) {
+        const fh = await readBytes(src, pos, hdrLen);
+        if (!looksLikeFrame(fh, idLen)) break; // パディング
+        const id = ascii(fh, 0, idLen);
+        let frameSize;
+        if (ver === 2) frameSize = u24be(fh, 3);
+        else if (ver === 3) frameSize = u32be(fh, 4);
+        else frameSize = await id3v24FrameSizeAt(src, pos, fh, tagEnd);
+        const frameFlags = ver === 2 ? 0 : fh[9];
+        const start = pos + hdrLen;
+        pos = start + frameSize;
+        if (pos > tagEnd) break;
+        if (id !== want) continue;
+        const data = await decodeId3FrameData(await readBytes(src, start, frameSize), ver, frameFlags, flags);
+        return { title: decodeId3Text(data), end };
+    }
+    return { title: null, end };
+}
+
+// id3v24FrameSize と同じ見分け方を、全体を読まずに行う
+async function id3v24FrameSizeAt(src, pos, fh, tagEnd) {
+    const safe = syncsafe(fh, 4), plain = u32be(fh, 4);
+    if (safe === plain) return safe;
+    const looksValid = async (p) => {
+        if (p === tagEnd) return true;
+        if (p > tagEnd) return false;
+        const nh = await readBytes(src, p, 4);
+        return looksLikeFrame(nh, 4) || (nh.length > 0 && nh.every((x) => x === 0));
+    };
+    if (!(await looksValid(pos + 10 + safe)) && (await looksValid(pos + 10 + plain))) return plain;
+    return safe;
+}
+
+// --- FLAC: ブロックの頭だけを読んで進み、VORBIS_COMMENT だけを中まで読む ---
+async function readFlacTitle(src, pos) {
+    for (let n = 0; n < 256; n++) {
+        const h = await readBytes(src, pos, 4);
+        if (h.length < 4) break;
+        const isLast = h[0] & 0x80, type = h[0] & 0x7f, len = u24be(h, 1);
+        if (type === 4) return vorbisTitle(await readBytes(src, pos + 4, len), 0);
+        if (isLast) break;
+        pos += 4 + len;
+    }
+    return null;
+}
+
+// Vorbis コメントの TITLE（p はベンダー文字列の長さの位置）
+function vorbisTitle(b, p) {
+    if (p + 4 > b.length) return null;
+    p += 4 + u32le(b, p);
+    if (p + 4 > b.length) return null;
+    const count = u32le(b, p); p += 4;
+    for (let i = 0; i < count && p + 4 <= b.length; i++) {
+        const len = u32le(b, p); p += 4;
+        const c = b.subarray(p, p + len); p += len;
+        const eq = c.indexOf(0x3d); // '='
+        if (eq !== 5 || latin1(c.subarray(0, 5)).toUpperCase() !== 'TITLE') continue;
+        const t = cleanText(utf8.decode(c.subarray(eq + 1)));
+        if (t) return t;
+    }
+    return null;
+}
+
+// --- MP4 / M4A: moov → (udta →) meta → ilst → ©nam → data を、箱の頭だけ読んでたどる ---
+async function boxAt(src, pos, limit) {
+    if (pos + 8 > limit) return null;
+    const h = await readBytes(src, pos, 16);
+    if (h.length < 8) return null;
+    let size = u32be(h, 0), hdr = 8;
+    const type = ascii(h, 4, 4);
+    if (size === 1) {
+        if (h.length < 16) return null;
+        size = u32be(h, 8) * 0x100000000 + u32be(h, 12);
+        hdr = 16;
+    } else if (size === 0) {
+        size = limit - pos;
+    }
+    if (size < hdr || pos + size > limit) return null;
+    return { type, start: pos + hdr, end: pos + size };
+}
+
+async function childBox(src, start, end, type) {
+    for (let p = start, n = 0; n < 1000; n++) {
+        const box = await boxAt(src, p, end);
+        if (!box) return null;
+        if (box.type === type) return box;
+        p = box.end;
+    }
+    return null;
+}
+
+async function readMp4Title(src) {
+    const moov = await childBox(src, 0, src.size, 'moov');
+    if (!moov) return null;
+    const metas = [];
+    const udta = await childBox(src, moov.start, moov.end, 'udta');
+    if (udta) metas.push(await childBox(src, udta.start, udta.end, 'meta'));
+    metas.push(await childBox(src, moov.start, moov.end, 'meta'));
+    for (const meta of metas) {
+        if (!meta) continue;
+        // ISO 形式の meta は version/flags の 4 バイトを持つ（QuickTime 形式は持たない）
+        const peek = await readBytes(src, meta.start + 4, 4);
+        const start = ascii(peek, 0, 4) === 'hdlr' ? meta.start : meta.start + 4;
+        const ilst = await childBox(src, start, meta.end, 'ilst');
+        const nam = ilst && await childBox(src, ilst.start, ilst.end, '©nam');
+        const data = nam && await childBox(src, nam.start, nam.end, 'data');
+        if (!data || data.end - data.start <= 8) continue;
+        const b = await readBytes(src, data.start, Math.min(data.end - data.start, 4096));
+        const kind = u32be(b, 0) & 0xffffff; // 1 = UTF-8, 2 = UTF-16
+        const text = b.subarray(8);
+        const t = cleanText(kind === 2 ? new TextDecoder('utf-16be').decode(text) : utf8.decode(text));
+        if (t) return t;
+    }
+    return null;
+}
+
+// --- Ogg (Vorbis / Opus) ---
+async function readOggTitle(src) {
+    let size = Math.min(src.size, 256 * 1024);
+    for (;;) {
+        const result = oggCommentPacket(await readBytes(src, 0, size));
+        if (result.complete || size >= src.size || size >= MAX_TITLE_FETCH) {
+            const pkt = result.packet;
+            if (!pkt) return null;
+            if (pkt[0] === 3 && ascii(pkt, 1, 6) === 'vorbis') return vorbisTitle(pkt, 7);
+            if (ascii(pkt, 0, 8) === 'OpusTags') return vorbisTitle(pkt, 8);
+            return null;
+        }
+        size = Math.min(src.size, size * 4, MAX_TITLE_FETCH);
+    }
+}
+
+// --- WAV / AIFF の ID3 チャンク ---
+async function readChunkId3Title(src, bigEndian) {
+    let pos = 12;
+    for (let n = 0; n < 1000 && pos + 8 <= src.size; n++) {
+        const h = await readBytes(src, pos, 8);
+        const id = ascii(h, 0, 4);
+        const size = bigEndian ? u32be(h, 4) : u32le(h, 4);
+        if (id === 'id3 ' || id === 'ID3 ') return (await readId3Title(src, pos + 8)).title;
         pos += 8 + size + (size & 1);
     }
     return null;

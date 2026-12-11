@@ -5,7 +5,7 @@ import {
     advanceOnEnd, actPlay, actPause, actSeek, actSelect, actNext, actPrev, actAdd, actRemove,
     actShuffle, actRepeat, actRate, sanitizeState, safeUrl, titleFromUrl, parsePlaylist,
     stateFromPlaylist, pickLeader, canControl, MAX_QUEUE,
-    isDriveUrl, directMediaUrl,
+    isDriveUrl, directMediaUrl, isAutoTitle,
 } from '../js/sync.js';
 
 const track = (n) => ({ title: `曲${n}`, url: `https://example.com/music/${n}.mp3` });
@@ -235,4 +235,15 @@ test('プレイリストに書いた Dropbox の共有リンクも直す', () =>
         { title: 'b.mp3', url: 'https://dl.dropboxusercontent.com/scl/fi/abc/b.mp3?rlkey=k' },
         { title: 'local.mp3', url: 'https://example.github.io/bgm/music/local.mp3' },
     ]);
+});
+
+test('曲名がファイル名から自動で付いたものかを見分ける（タグの曲名に差し替えてよいか）', () => {
+    const url = 'https://example.com/music/%E7%A5%9D%E7%A6%8F.mp3';
+    assert.equal(isAutoTitle({ url, title: '祝福.mp3' }), true);
+    assert.equal(isAutoTitle({ url, title: '祝福' }), false);
+    assert.equal(isAutoTitle({ url: 'https://example.com/a%20%20b.mp3', title: 'a b.mp3' }), true); // 空白はまとめて比べる
+    // プレイリストで曲名を省いた曲・URL 欄で曲名を空にした曲は自動
+    const [noTitle, withTitle] = parsePlaylist({ tracks: ['x.mp3', { file: 'y.mp3', title: '曲名' }] }, 'https://example.com/music/playlist.json');
+    assert.equal(isAutoTitle(noTitle), true);
+    assert.equal(isAutoTitle(withTitle), false);
 });
